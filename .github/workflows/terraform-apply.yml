@@ -1,0 +1,72 @@
+name: Terraform Apply — Merge to main
+
+on:
+  push:
+    branches: [main]
+    paths: ['environments/**', 'modules/**']
+
+env:
+  AWS_REGION: ap-south-1
+  TF_VERSION: "1.7.5"
+
+jobs:
+  apply:
+    name: Apply — ${{ matrix.environment }}
+    runs-on: ubuntu-latest
+    # Deploy in order: dev → staging → prod (each waits for the previous)
+    strategy:
+      max-parallel: 1
+      matrix:
+        environment: [dev, staging, prod]
+
+    environment:
+      name: ${{ matrix.environment }}   # requires manual approval for prod via GitHub Environments
+
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Terraform ${{ env.TF_VERSION }}
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Configure AWS via OIDC (no long-lived keys)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Terraform Init
+        run: terraform init -input=false
+        working-directory: environments/${{ matrix.environment }}
+
+      - name: Terraform Apply
+        run: |
+          terraform apply \
+            -var-file="${{ matrix.environment }}.tfvars" \
+            -auto-approve \
+            -input=false \
+            -no-color 2>&1 | tee apply.txt
+        working-directory: environments/${{ matrix.environment }}
+
+      - name: Slack — Apply Success
+        if: success()
+        run: |
+          curl -s -X POST ${{ secrets.SLACK_WEBHOOK_URL }} \
+            -H 'Content-type: application/json' \
+            -d '{
+              "text": "✅ *Terraform Apply* — `${{ matrix.environment }}` completed successfully. Triggered by `${{ github.actor }}` on SHA `${{ github.sha }}`."
+            }'
+
+      - name: Slack — Apply Failed
+        if: failure()
+        run: |
+          curl -s -X POST ${{ secrets.SLACK_WEBHOOK_URL }} \
+            -H 'Content-type: application/json' \
+            -d '{
+              "text": "❌ *Terraform Apply FAILED* — `${{ matrix.environment }}`\n<${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View logs>"
+            }'

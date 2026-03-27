@@ -1,0 +1,83 @@
+name: Drift Detection — Scheduled terraform plan
+
+# Runs every 6 hours — non-zero exit code means infrastructure has drifted
+# from declared Terraform state (someone made a manual ClickOps change)
+on:
+  schedule:
+    - cron: '0 */6 * * *'   # every 6 hours: 00:00, 06:00, 12:00, 18:00 UTC
+  workflow_dispatch:          # allow manual trigger at any time
+
+env:
+  AWS_REGION: ap-south-1
+  TF_VERSION: "1.7.5"
+
+jobs:
+  drift-detection:
+    name: Detect Drift — ${{ matrix.environment }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: [dev, staging, prod]
+
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Configure AWS via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Terraform Init
+        run: terraform init -input=false
+        working-directory: environments/${{ matrix.environment }}
+
+      # Exit codes:
+      #   0 = no changes (no drift)
+      #   1 = error
+      #   2 = changes found (DRIFT DETECTED)
+      - name: Terraform Plan — Drift Check
+        id: drift
+        run: |
+          terraform plan \
+            -var-file="${{ matrix.environment }}.tfvars" \
+            -detailed-exitcode \
+            -input=false \
+            -no-color 2>&1 | tee drift_output.txt
+          echo "exit_code=$?" >> $GITHUB_OUTPUT
+        working-directory: environments/${{ matrix.environment }}
+        continue-on-error: true
+
+      - name: ✅ No Drift Detected
+        if: steps.drift.outputs.exit_code == '0'
+        run: |
+          echo "✅ ${{ matrix.environment }}: No drift detected. Infrastructure matches declared state."
+
+      - name: ⚠️ Slack Alert — Drift Detected
+        if: steps.drift.outputs.exit_code == '2'
+        run: |
+          DIFF=$(cat environments/${{ matrix.environment }}/drift_output.txt | tail -30)
+          curl -s -X POST ${{ secrets.SLACK_WEBHOOK_URL }} \
+            -H 'Content-type: application/json' \
+            -d "{
+              \"text\": \"⚠️ *Infrastructure Drift Detected* in *\`${{ matrix.environment }}\`*\n\nSomeone made a manual change outside of Terraform.\n\nRemediate:\n• \`terraform import\` to bring the resource under Terraform management, OR\n• \`terraform apply\` to revert ClickOps changes\n\n<${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View full diff>\"
+            }"
+
+      - name: ❌ Slack Alert — Plan Error
+        if: steps.drift.outputs.exit_code == '1'
+        run: |
+          curl -s -X POST ${{ secrets.SLACK_WEBHOOK_URL }} \
+            -H 'Content-type: application/json' \
+            -d "{
+              \"text\": \"❌ *Drift Detection ERRORED* in *\`${{ matrix.environment }}\`*\nTerraform plan failed — check credentials or state file.\n<${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View logs>\"
+            }"
