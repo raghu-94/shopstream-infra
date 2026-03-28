@@ -3,8 +3,9 @@ name: Drift Detection — Scheduled terraform plan
 # Runs every 6 hours — non-zero exit code means infrastructure has drifted
 # from declared Terraform state (someone made a manual ClickOps change)
 on:
-  schedule:
-    - cron: '0 */6 * * *'   # every 6 hours: 00:00, 06:00, 12:00, 18:00 UTC
+  # schedule:
+  #   - cron: '0 */6 * * *'   # every 6 hours: 00:00, 06:00, 12:00, 18:00 UTC
+  #   ^^^ DISABLED — re-enable once AWS OIDC credentials are configured
   workflow_dispatch:          # allow manual trigger at any time
 
 env:
